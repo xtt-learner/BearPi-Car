@@ -14,6 +14,7 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt, maximum_filter
 
 MARKER_LENGTH_TOLERANCE = .15
+MIN_TABLE_SUPPORT_POINTS = 6
 
 
 def _points(value, name, minimum=0):
@@ -67,7 +68,7 @@ def calibrate_marker(corners, side_cm, floor_points, camera_centers, car_width_c
     if np.max(np.abs((corners - center) @ marker_normal)) * scale > .15:
         raise ValueError("marker corners are not coplanar")
 
-    floor = _points(floor_points, "table support points", 12)
+    floor = _points(floor_points, "table support points", MIN_TABLE_SUPPORT_POINTS)
     centroid = floor.mean(axis=0)
     _, spread, axes = np.linalg.svd(floor - centroid, full_matrices=False)
     if spread[1] / math.sqrt(len(floor)) * scale < side_cm / 2:
@@ -76,6 +77,37 @@ def calibrate_marker(corners, side_cm, floor_points, camera_centers, car_width_c
     residuals = np.abs((floor - centroid) @ up) * scale
     if np.sqrt(np.mean(residuals ** 2)) > .35 or np.percentile(residuals, 95) > .6:
         raise ValueError("table support points are not sufficiently planar")
+    # Estimate the complete fit's uncertainty at the marker, accounting for
+    # residual noise, support baselines and extrapolation. A 0.5mm noise floor
+    # prevents perfectly fitted sparse points from claiming zero uncertainty.
+    noise_sigma=max(.05,float(np.linalg.norm(residuals)/math.sqrt(len(floor)-3)))
+    leverage=1./len(floor)+float(np.sum((((center-centroid)@axes[:2].T)/spread[:2])**2))
+    height_uncertainty=3.*noise_sigma*math.sqrt(leverage)
+    angle_uncertainty=math.degrees(math.atan(3.*noise_sigma/(spread[1]*scale)))
+    if height_uncertainty>.5 or angle_uncertainty>5.:
+        raise ValueError(f"桌面平面外推不可靠：小车处高度预测不确定度 {height_uncertainty:.2f} cm，角度不确定度 {angle_uncertainty:.1f}°")
+    # Leave-one-out fits still reject rank-deficient support and report
+    # sensitivity. Their height shifts are not errors of the complete fit:
+    # deleting a long baseline changes the geometry of the fitting problem.
+    check_ids=range(len(floor)) if len(floor)<=32 else np.unique(np.linspace(0,len(floor)-1,16,dtype=int))
+    max_angle=max_shift=0.
+    reference_height=float((center-centroid)@up)
+    for index in check_ids:
+        subset=np.delete(floor,index,axis=0);origin=subset.mean(0)
+        _,local_spread,local_axes=np.linalg.svd(subset-origin,full_matrices=False)
+        if local_spread[1] <= max(1e-8/scale,3.*local_spread[2]):
+            raise ValueError("桌面支撑不稳定：依赖单个特征点，移除后无法确定可靠平面")
+        normal=local_axes[-1]
+        if normal@up<0:normal=-normal
+        max_angle=max(max_angle,math.degrees(math.acos(float(np.clip(normal@up,-1,1)))))
+        max_shift=max(max_shift,abs(float((center-origin)@normal)-reference_height)*scale)
+    plane_support={"method":"svd_full_fit_uncertainty_v2",
+                   "point_count":len(floor),"minimum_points":MIN_TABLE_SUPPORT_POINTS,
+                   "spread_cm":(spread/math.sqrt(len(floor))*scale).tolist(),
+                   "rms_error_cm":float(np.sqrt(np.mean(residuals**2))),
+                   "noise_sigma_cm":noise_sigma,"height_uncertainty_3sigma_cm":height_uncertainty,
+                   "angle_uncertainty_3sigma_deg":angle_uncertainty,
+                   "leave_one_out_max_angle_deg":max_angle,"leave_one_out_max_height_change_cm":max_shift}
     cameras = _points(camera_centers, "registered camera centers", 2)
     if np.max(np.linalg.norm(cameras - cameras[0], axis=1)) * scale < .5:
         raise ValueError("at least two independent camera positions are required")
@@ -97,6 +129,7 @@ def calibrate_marker(corners, side_cm, floor_points, camera_centers, car_width_c
     return {
         "cm_per_scene_unit": scale, "car_width_cm": car_width_cm,
         "marker_length_tolerance": MARKER_LENGTH_TOLERANCE,
+        "plane_support":plane_support,
         "vehicle": {"shape": car_shape, "width_cm": car_width_cm, "length_cm": car_length_cm,
                     "margin_cm": .5},
         "geometry": {"start": start.tolist(), "front": (start + forward * side_cm / scale).tolist(),
@@ -124,7 +157,7 @@ def build_navigation_grid(calibration, floor_points, obstacle_points, floor_view
     margin_cm = float(margin_cm)
     if not math.isfinite(margin_cm) or margin_cm < 0:
         raise ValueError("clearance margin must be finite and nonnegative")
-    floor = _points(floor_points, "table support points", 12)
+    floor = _points(floor_points, "table support points", MIN_TABLE_SUPPORT_POINTS)
     obstacles = _points(obstacle_points, "obstacle points")
     views = list(floor_views)
     if len(views) < 2 or not all(callable(view) for view in views):

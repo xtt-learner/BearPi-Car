@@ -22,6 +22,52 @@ def fixture(scale=2.0, width=80.0):
 
 
 class CalibrationChecks(unittest.TestCase):
+    def sparse_floor(self):
+        # Multi-view floor tracks can be clustered, with a few long baselines.
+        # Removing a baseline changes the extrapolated height much more than
+        # the uncertainty of the complete fit at the vehicle.
+        return np.array([[-6.602,1.542,.028],[-5.708,2.883,.067],
+                         [-6.627,1.431,-.005],[-6.627,1.431,-.005],
+                         [-5.746,1.575,-.095],[39.816,-.429,.001],
+                         [-8.505,-8.433,.009]])
+
+    def test_complete_plane_quality_is_not_replaced_by_a_deleted_baseline(self):
+        corners,_,cameras=fixture(scale=1)
+        corners+=np.array([10.,4.4,7.65])
+        cal=geometry.calibrate_marker(corners,5,self.sparse_floor(),cameras)
+        quality=cal['plane_support']
+        self.assertGreater(quality['leave_one_out_max_height_change_cm'],.5)
+        self.assertLess(quality['height_uncertainty_3sigma_cm'],.2)
+        self.assertLess(quality['rms_error_cm'],.05)
+
+    def test_plane_extrapolation_too_far_from_support_still_fails(self):
+        corners,_,cameras=fixture(scale=1)
+        corners+=np.array([500.,500.,0.])
+        with self.assertRaisesRegex(ValueError,'外推|预测|uncertainty'):
+            geometry.calibrate_marker(corners,5,self.sparse_floor(),cameras)
+
+    def test_subset_conditioning_depends_on_noise_not_a_fixed_half_centimeter(self):
+        corners,_,cameras=fixture()
+        floor=np.array([[x,.45*(-1)**i,0] for i,x in enumerate(range(-18,19,6))]+[[0,20,0]],float)/2
+        cal=geometry.calibrate_marker(corners,5,floor,cameras)
+        self.assertEqual(cal['plane_support']['point_count'],8)
+
+    def test_eight_well_spread_table_points_are_enough_when_plane_is_stable(self):
+        corners,_,cameras=fixture()
+        floor=np.array([[-20,-20,0],[-20,20,0],[20,-20,0],[20,20,0],
+                        [0,-20,0],[0,20,0],[-20,0,0],[20,0,0]],float)/2
+        cal=geometry.calibrate_marker(corners,5,floor,cameras)
+        self.assertEqual(cal['plane_support']['point_count'],8)
+        self.assertLess(cal['plane_support']['leave_one_out_max_angle_deg'],1e-5)
+        grid=geometry.build_navigation_grid(cal,floor,[],[lambda p:np.ones(len(p),bool)]*2)
+        self.assertTrue(grid)
+
+    def test_plane_supported_by_only_one_offline_anchor_is_unstable(self):
+        corners,_,cameras=fixture()
+        floor=np.array([[x,0,0] for x in range(-15,16,5)]+[[0,15,0]],float)
+        with self.assertRaisesRegex(ValueError,'稳定|stability|支撑'):
+            geometry.calibrate_marker(corners,5,floor,cameras)
+
     def test_fifteen_percent_marker_length_tolerance_matches_display_and_calibration(self):
         from auto_scene_targets import marker_display_pose
         corners, floor, cameras = fixture()

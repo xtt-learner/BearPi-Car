@@ -469,7 +469,8 @@ def table_support_mask(observed_floor, foreground, mode="foreground"):
 def confirmed_car_points(instances, detections, xyz, calibration, car_detections=None):
     """Identify self surfaces, preserving independently localized objects.
 
-    Car identity needs a multi-view instance or a mask covering the marker.
+    Car identity uses a multi-view instance, a mask covering the marker, or a
+    car label tightly matching the marker-verified physical chassis footprint.
     A bounded 1cm neighborhood closes sparse semantic cracks, never consuming
     an independently localized cup or another target.
     """
@@ -502,6 +503,15 @@ def confirmed_car_points(instances, detections, xyz, calibration, car_detections
         if len(nearby)>=2 and len(nearby)>=.7*len(ids):nearby_car_masks.append((detection["view"],nearby))
     if len({view for view,_ in nearby_car_masks})>=2:
         seeds.update(pid for _,ids in nearby_car_masks for pid in ids)
+    # Reflective chassis may have a usable car mask in only one image. Its
+    # reconstructed tracks are still multi-view geometry. A car label confined
+    # to the measured footprint (plus 5mm association uncertainty) can identify
+    # self surfaces without widening the physical collision footprint.
+    for _,ids in nearby_car_masks:
+        for pid in ids:
+            delta=xyz[pid]-start
+            if (abs(delta@right)*scale < vehicle["width_cm"]/2+.5
+                    and abs(delta@forward)*scale < vehicle["length_cm"]/2+.5):seeds.add(pid)
     for instance in instances:
         if instance["label"] != "robot car":continue
         votes=Counter(pid for i in instance["detection_indices"] for pid in detections[i]["point_ids"])
@@ -510,6 +520,21 @@ def confirmed_car_points(instances, detections, xyz, calibration, car_detections
                  if d.get("car_part") for pid in d["point_ids"])
     seeds={pid for pid in seeds if pid not in protected and near_body(pid)}
     if not seeds:return set()
+    # A reflective track can extend beyond the nominal square in the sparse
+    # model. Follow connected, explicitly car-labelled tracks from the verified
+    # chassis seeds. Do not flood through unlabelled space or another object.
+    labelled=set().union(*(ids for _,ids in nearby_car_masks))-protected
+    labelled=sorted(pid for pid in labelled if near_body(pid))
+    if labelled:
+        tree=cKDTree(np.asarray([xyz[pid] for pid in labelled]))
+        pending=list(seeds)
+        while pending:
+            pid=pending.pop()
+            for index in tree.query_ball_point(xyz[pid],1./scale):
+                neighbor=labelled[index]
+                if neighbor not in seeds:
+                    seeds.add(neighbor)
+                    pending.append(neighbor)
     tree=cKDTree(np.asarray([xyz[pid] for pid in sorted(seeds)]))
     return seeds|{pid for pid in xyz if pid not in protected and near_body(pid)
                   and tree.query(xyz[pid])[0]*scale <= 1.}
@@ -750,10 +775,10 @@ def automatic_scene(workspace, model, result, device="auto", marker_size_cm=5., 
         if marker_pose_error:
             raise ValueError(marker_pose_error)
         corners, errors = marker_corners, marker_errors
-        if len(floor_points) < 12:
-            raise ValueError(f"桌面有效三维点不足：当前 {len(floor_points)} 个，需要至少 12 个。"
+        from auto_navigation_geometry import calibrate_marker, build_navigation_grid,MIN_TABLE_SUPPORT_POINTS
+        if len(floor_points) < MIN_TABLE_SUPPORT_POINTS:
+            raise ValueError(f"桌面有效三维点不足：当前 {len(floor_points)} 个，需要至少 {MIN_TABLE_SUPPORT_POINTS} 个，再进行平面质量与稳定性检查。"
                              f"模型共有 {len(xyz)} 个点；{len(floor_records)} 张照片检出了桌面掩码。")
-        from auto_navigation_geometry import calibrate_marker, build_navigation_grid
         calibration = calibrate_marker(corners, marker_size_cm, floor_points,
                                        np.asarray([view.projection_center() for view in model.images.values()]),
                                        car_width_cm=car_width_cm,car_shape=car_shape,car_length_cm=car_length_cm)
@@ -762,6 +787,7 @@ def automatic_scene(workspace, model, result, device="auto", marker_size_cm=5., 
                                 "marker_geometry": marker_geometry,
                                 "dictionary": "DICT_4X4_50"}
         scene["cm_per_scene_unit"] = calibration["cm_per_scene_unit"]
+        scene["diagnostics"]["table_support_quality"]=calibration["plane_support"]
         scene["geometry"] = {**calibration["geometry"], "target": calibration["geometry"]["start"],
                              "stop": calibration["geometry"]["start"]}
         # Keep every nonfloor point, including car detections. The geometry

@@ -10,6 +10,25 @@ from auto_scene_targets import associate_instances, automatic_scene
 
 
 class Associations(unittest.TestCase):
+    def test_one_view_car_label_can_match_verified_chassis_geometry(self):
+        from auto_scene_targets import confirmed_car_points
+        xyz={0:np.array([8.7,2,2]),1:np.array([8.6,6,2]),2:np.array([12.,0,2])}
+        detections=[dict(label='robot car',view='a',point_ids=set(xyz),car_part=False)]
+        cal=dict(geometry=dict(start=[0,0,0],front=[0,1,0],up=[0,0,1]),cm_per_scene_unit=1.,
+                 vehicle=dict(shape='rectangle',width_cm=17.,length_cm=17.))
+        self.assertEqual(confirmed_car_points([],detections,xyz,cal),{0,1})
+
+    def test_connected_car_tracks_outside_nominal_square_are_self_not_obstacles(self):
+        from auto_scene_targets import confirmed_car_points
+        xyz={i:np.array([8.6,y,2.]) for i,y in enumerate((8.5,9.2,9.9,10.6,11.3,12.))}
+        xyz[6]=np.array([12.,12.,2.])  # disconnected false car detection
+        xyz[7]=np.array([8.6,12.5,2.]) # independently localized cup touching the car mask
+        cal=dict(geometry=dict(start=[0,0,0],front=[0,1,0],up=[0,0,1]),
+                 cm_per_scene_unit=1.,vehicle=dict(shape='rectangle',width_cm=17.,length_cm=17.))
+        detection=dict(view='a',label='robot car',point_ids=set(xyz))
+        objects=[dict(label='cup',point_ids={7})]
+        self.assertEqual(confirmed_car_points(objects,[detection],xyz,cal),set(range(6)))
+
     def test_car_identity_survives_overlapping_car_cup_and_box_labels(self):
         from auto_scene_targets import confirmed_car_points
         xyz={i:np.array([9.,float(i)*2,1.]) for i in range(4)}
