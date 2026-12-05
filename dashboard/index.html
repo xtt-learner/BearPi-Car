@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BearPi 导航台</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="stylesheet" href="/dashboard.css">
   <link rel="stylesheet" href="/vendor/supersplat/index.css">
   <script src="/dashboard.js" defer></script>
@@ -32,10 +33,16 @@
         <div id="gs-viewer" hidden aria-label="可旋转的高斯场景"></div>
         <div id="gs-overlay" hidden>
           <svg id="gs-annotations" width="100%" height="100%" aria-hidden="true">
+            <defs><marker id="gs-car-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7 Z" fill="#44d9ed"/></marker></defs>
             <g id="gs-target-outlines"></g>
+            <g id="gs-car-overlay" hidden>
+              <line id="gs-car-direction" marker-end="url(#gs-car-arrow)"/>
+              <g id="gs-car-position"><circle r="11"/><circle r="3" fill="#44d9ed"/></g>
+              <text id="gs-car-label">小车位置（拍摄时）</text>
+            </g>
             <g id="gs-route-overlay" hidden>
               <line id="gs-heading"/>
-              <line id="gs-path"/>
+              <polyline id="gs-path" fill="none"/>
               <circle id="gs-start" r="4"/>
               <circle id="gs-end" r="6"/>
               <text id="gs-end-label">计划停车点</text>
@@ -52,8 +59,8 @@
         </div>
       </div>
       <div class="legend">
-        <span data-route-legend><i class="car-color"></i>拍摄时的小车</span>
-        <span data-route-legend><i class="cup-color"></i>蓝杯</span>
+        <span id="car-legend" data-route-legend><i class="car-color"></i>拍摄时的小车 · 箭头朝车头</span>
+        <span data-route-legend><i class="cup-color"></i>目标物品</span>
         <span data-route-legend><i class="path-color"></i>计划路线</span>
         <span id="recon-legend" hidden>原色点云 · 尺度未标定</span>
         <span class="view-hint">拖动旋转 · 滚动缩放</span>
@@ -70,12 +77,28 @@
         <p id="photo-selection" class="muted reconstruction-info">选择含 2–40 张 JPG 或 PNG 照片的文件夹。</p>
         <label class="gs-option"><input id="train-gs" type="checkbox" disabled>生成实景 GS</label>
         <p id="gs-option-note" class="muted" hidden>后端加载 GS 训练工具后可选。</p>
+        <label class="gs-option"><input id="auto-targets" type="checkbox" checked>自动识别目标并标定场景</label>
+        <details class="equipment-settings">
+          <summary>小车与标定码参数</summary>
+          <p class="muted">使用 ArUco DICT_4X4_50 的 0 号码。将黑色方形的上边朝向车头，中心垂直位于车轴中点上方，码面与行驶地面平行。</p>
+          <label>黑色方形边长（cm）<input id="marker-size" type="number" min="1" max="50" step="0.1" value="5" required></label>
+          <label>车身形状<select id="car-shape"><option value="rectangle" selected>方形 / 矩形</option><option value="circle">圆形</option></select></label>
+          <label>车身宽度 / 圆形直径（cm）<input id="car-width" type="number" min="1" max="50" step="0.1" value="17" required></label>
+          <label>车身长度（cm）<input id="car-length" type="number" min="1" max="50" step="0.1" value="17" required></label>
+          <label>杯子任务<select id="cup-action"><option value="contact" selected>直接接触杯子</option><option value="approach">停在杯子旁</option></select></label>
+          <label>行驶表面<select id="table-support-mode"><option value="flat_tabletop" selected>连续平整桌面：推断遮挡区</option><option value="observed_only">严格模式：仅使用直接看见的桌面</option></select></label>
+          <p class="muted">桌面模式适用于没有洞口、边界为凸形的平整桌面。遮挡下方按桌面推断，物体仍参与碰撞检查；出发前请核对实际通路。</p>
+          <a href="/navigation-marker.svg" target="_blank" rel="noopener">打印标定码</a>
+          <p class="muted">黑边长应为 5 cm；缩放后请填实际黑边长。方形车身填实际边长，例如宽 17、长 17 cm；尺寸应包含突出部件。定位码中心须在车身中心上方，上边朝向车头。照片应覆盖目标和沿途地面。</p>
+        </details>
         <p id="reconstruction-status" class="muted reconstruction-info" role="status" hidden></p>
         <div id="reconstruction-result" class="reconstruction-actions reconstruction-info" hidden>
           <button id="view-reconstruction" class="secondary-button" type="button">查看重建点云</button>
           <a id="download-reconstruction" href="#" download="scene.ply">下载 PLY</a>
           <a id="download-gs" href="#" download="gaussians.ply" hidden>下载 GS</a>
         </div>
+        <button id="activate-scene" class="primary-button reconstruction-info" type="button" hidden disabled>设为导航场景</button>
+        <p id="activation-status" class="muted reconstruction-info" role="status" hidden></p>
         <button id="view-navigation" class="secondary-button reconstruction-info" type="button" hidden>返回导航场景</button>
       </section>
       <section class="panel side-panel">
@@ -83,16 +106,49 @@
         <form id="target-search" class="target-search" hidden>
           <label for="target-keyword">目标关键词</label>
           <div class="reconstruction-actions">
-            <input id="target-keyword" type="search" placeholder="蓝杯、小摆件" maxlength="48">
+            <input id="target-keyword" type="search" placeholder="杯子、花瓶、物品名称" maxlength="48">
             <button class="secondary-button" type="submit">搜索</button>
           </div>
         </form>
         <p id="target-search-status" class="muted reconstruction-info" role="status" hidden></p>
+        <p id="target-summary" class="muted reconstruction-info" role="status" hidden></p>
         <div id="target-list" class="target-list" role="group" aria-label="场景中的物品"></div>
         <button id="target" class="target" type="button" aria-pressed="false" disabled>
           <span class="target-icon" aria-hidden="true"></span><span id="target-name">蓝杯</span><span class="target-action" id="target-action">查看路线 ›</span>
         </button>
-        <p id="no-scene-target" class="muted" hidden>等待语义分割和目标标注。</p>
+        <p id="no-scene-target" class="muted" hidden>当前场景尚无已识别目标。</p>
+        <details id="unconfirmed-targets" class="unconfirmed-targets" hidden>
+          <summary id="unconfirmed-summary">未核实检测候选</summary>
+          <p class="muted reconstruction-info">以下仅为模型检测候选，可能包含误检，尚无可靠三维坐标，不可选作导航目标。</p>
+          <div id="candidate-list" class="target-list"></div>
+        </details>
+      </section>
+      <section class="panel side-panel" id="offline-setup">
+        <h2>实车测试准备</h2>
+        <p class="muted reconstruction-info">连接 BearPi-Car 热点后，本页离线可用。“无法访问 Internet”正常，无需切回其他 Wi-Fi。</p>
+        <p id="setup-connection" class="muted">正在读取连接状态…</p>
+        <button id="setup-check" class="secondary-button" type="button">检查小车连接</button>
+        <a href="http://192.168.4.1/voice/status" target="_blank" rel="noopener">查看小车状态</a>
+        <p class="muted reconstruction-info">若检测失败，请保持热点连接；启用了 Clash / VPN 的 TUN 模式时，可暂停 TUN 后再检查。</p>
+        <details id="setup-calibration" class="equipment-settings" open>
+          <summary>测量小车速度（保存后复用）</summary>
+          <p id="setup-rates" class="muted"></p>
+          <label>测试与导航档位<input id="setup-level" type="number" min="1" max="30" step="1" value="20" required></label>
+          <p class="muted reconstruction-info">5 cm 定位码已用于换算场景尺寸。这里测量的是小车每秒实际走多远，用于将路线距离换成电机运行时间，保存后无需每次重测。下面按钮会让实车短动；当前直行路线只需填写前进距离。</p>
+          <div class="setup-buttons">
+            <button id="setup-forward" class="secondary-button" type="button">前进 1 秒</button>
+            <button id="setup-backward" class="secondary-button" type="button">后退 1 秒</button>
+            <button id="setup-left" class="secondary-button" type="button">左转 0.3 秒</button>
+            <button id="setup-right" class="secondary-button" type="button">右转 0.3 秒</button>
+          </div>
+          <label>前进 1 秒的实测距离（cm）<input id="setup-distance" type="number" min="0.01" step="any" placeholder="实测值"></label>
+          <label>左转 0.3 秒的实测角度（°）<input id="setup-left-angle" type="number" min="0.01" step="any" placeholder="可稍后填"></label>
+          <label>右转 0.3 秒的实测角度（°）<input id="setup-right-angle" type="number" min="0.01" step="any" placeholder="可稍后填"></label>
+          <button id="setup-save" class="primary-button" type="button">保存速度到本机</button>
+        </details>
+        <p id="setup-feedback" class="muted reconstruction-info" role="status"></p>
+        <p class="muted reconstruction-info">短动后把车摆回拍摄起点并对准车头，再点击下方“重置起点”。选杯子预览，勾选摆放确认后出发。撞杯后需将车和杯子都恢复原位，再重新设为导航场景测试。</p>
+        <button id="setup-reset" class="secondary-button" type="button">已摆回起点，重置定位</button>
       </section>
       <section class="panel side-panel">
         <h2>路线预览</h2>

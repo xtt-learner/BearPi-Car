@@ -78,7 +78,10 @@ static bool SelectAccessPoint(WifiDeviceConfig *config)
         return false;
     }
     memcpy(config->bssid, selected->bssid, sizeof(config->bssid));
-    config->freq = (unsigned int)selected->frequency;
+    /* A nonzero frequency selects blocking hi_wifi_sta_fast_connect() in this
+     * SDK. It can report failure after CONNECTED while holding the event lock.
+     * Keep the matched BSSID, but use ordinary asynchronous association. */
+    config->freq = 0;
     printf("[REMOTE] Scan: " VOICE_WIFI_SSID " found, frequency=%d MHz RSSI(raw)=%d\r\n",
            selected->frequency, selected->rssi);
     return true;
@@ -128,7 +131,8 @@ static void ReportCommands(struct netif *interface)
     VoiceCommandsSetOnline(true);
     uint32_t linkChecked = osKernelGetTickCount();
     for (;;) {
-        unsigned int id = VoiceCommandTake();
+        unsigned int event = 0;
+        unsigned int id = VoiceCommandTake(&event);
         if (id != 0 || osKernelGetTickCount() - linkChecked >= VoiceTicks(250)) {
             if (!WifiLinked() || netifapi_dhcp_is_bound(interface) != ERR_OK) {
                 if (id != 0) {
@@ -140,7 +144,7 @@ static void ReportCommands(struct netif *interface)
         }
         if (id != 0) {
             const char *error;
-            int status = VoicePostCommand(id, &error);
+            int status = VoicePostCommand(id, event, &error);
             if (status >= 200 && status < 300) {
                 printf("[REMOTE] ID=%u reported HTTP=%d\r\n", id, status);
             } else if (status < 0) {
@@ -192,7 +196,7 @@ static void RemoteTask(void *argument)
         int network = -1;
         WifiErrorCode added = AddDeviceConfig(&config, &network);
         if (added == WIFI_SUCCESS) {
-            printf("[REMOTE] Joining " VOICE_WIFI_SSID "\r\n");
+            printf("[REMOTE] Joining " VOICE_WIFI_SSID " (standard connect)\r\n");
             atomic_store_explicit(&disconnectReason, 0, memory_order_relaxed);
             WifiErrorCode connecting = ConnectTo(network);
             if (connecting == WIFI_SUCCESS) {

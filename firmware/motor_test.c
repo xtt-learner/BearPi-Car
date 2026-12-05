@@ -48,29 +48,46 @@ static int Reverses(char before, char after)
                                RightForward(before) != RightForward(after));
 }
 
+/* Restore the upstream chassis polarity fix (1c6c5e6): DIR high is forward.
+ * Logical wheel order and motor polarity are independent corrections. */
+#ifndef CAR_INVERT_MOTORS
+#define CAR_INVERT_MOTORS 1
+#endif
+
+static WifiIotGpioValue DriveLevel(int forward)
+{
+#if CAR_INVERT_MOTORS
+    return forward ? WIFI_IOT_GPIO_VALUE1 : WIFI_IOT_GPIO_VALUE0;
+#else
+    return forward ? WIFI_IOT_GPIO_VALUE0 : WIFI_IOT_GPIO_VALUE1;
+#endif
+}
+
 static unsigned int StartWheels(char cmd, int l, int r)
 {
     unsigned int error = 0;
-    /* M1 left, M2 right. Low is forward, verified with this wiring. */
-    WifiIotGpioValue left = LeftForward(cmd) ? WIFI_IOT_GPIO_VALUE0 : WIFI_IOT_GPIO_VALUE1;
-    WifiIotGpioValue right = RightForward(cmd) ? WIFI_IOT_GPIO_VALUE0 : WIFI_IOT_GPIO_VALUE1;
-    error |= GpioSetOutputVal(WIFI_IOT_GPIO_IDX_10, left);
-    error |= GpioSetOutputVal(WIFI_IOT_GPIO_IDX_12, right);
+    /* Physical chassis: M1 is the right wheel, M2 is the left wheel.
+     * Map both DIR and PWM here so all clients keep logical left/right.
+     * Apply the chassis polarity fix to both physical motor channels. */
+    WifiIotGpioValue motor1 = DriveLevel(RightForward(cmd));
+    WifiIotGpioValue motor2 = DriveLevel(LeftForward(cmd));
+    error |= GpioSetOutputVal(WIFI_IOT_GPIO_IDX_10, motor1);
+    error |= GpioSetOutputVal(WIFI_IOT_GPIO_IDX_12, motor2);
     if (error != 0) return error;
     /* Stop() sets both enable pins to GPIO outputs low before a change.
      * Hold an enable high for full duty, without a PWM counter edge. */
-    if (l == 100) {
+    if (r == 100) {
         error = GpioSetOutputVal(WIFI_IOT_GPIO_IDX_7, WIFI_IOT_GPIO_VALUE1);
-    } else if (l != 0) {
+    } else if (r != 0) {
         error |= IoSetFunc(WIFI_IOT_IO_NAME_GPIO_7, WIFI_IOT_IO_FUNC_GPIO_7_PWM0_OUT);
-        if (error == 0) error |= PwmStart(WIFI_IOT_PWM_PORT_PWM0, l * 400, 40000);
+        if (error == 0) error |= PwmStart(WIFI_IOT_PWM_PORT_PWM0, r * 400, 40000);
     }
     if (error != 0) return error;
-    if (r == 100) {
+    if (l == 100) {
         error = GpioSetOutputVal(WIFI_IOT_GPIO_IDX_8, WIFI_IOT_GPIO_VALUE1);
-    } else if (r != 0) {
+    } else if (l != 0) {
         error |= IoSetFunc(WIFI_IOT_IO_NAME_GPIO_8, WIFI_IOT_IO_FUNC_GPIO_8_PWM1_OUT);
-        if (error == 0) error |= PwmStart(WIFI_IOT_PWM_PORT_PWM1, r * 400, 40000);
+        if (error == 0) error |= PwmStart(WIFI_IOT_PWM_PORT_PWM1, l * 400, 40000);
     }
     return error;
 }
@@ -162,7 +179,8 @@ static hi_u32 CarInfo(hi_s32 argc, const hi_char **argv)
 {
     (void)argc;
     (void)argv;
-    hi_at_printf("[CAR] VERSION car-stage1-v12\r\nOK\r\n");
+    hi_at_printf("[CAR] VERSION car-stage1-v12\r\n[CAR] WHEEL MAP left=M2 right=M1\r\n"
+                 "[CAR] MOTOR POLARITY invert=%d\r\nOK\r\n", CAR_INVERT_MOTORS);
     return 0;
 }
 
@@ -191,6 +209,8 @@ static void MotorTask(void *arg)
     g_ready = 1;
     osMutexRelease(g_lock);
     printf("\r\n[CAR] READY - STOPPED - car-stage1-v12\r\n");
+    printf("[CAR] WHEEL MAP left=M2 right=M1\r\n");
+    printf("[CAR] MOTOR POLARITY invert=%d\r\n", CAR_INVERT_MOTORS);
     printf("[CAR] AT+CAR=n: 1=left 2=right 3=back 4=forward 5=left turn 6=right turn 0=stop\r\n");
     printf("[CAR] Normal 60%% / Sport 100%% PWM; pulse tests 30%%; each test 500ms; wheels OFF ground; no auto-send\r\n");
     int active_l = 0, active_r = 0;

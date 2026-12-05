@@ -1,4 +1,5 @@
 #include "wifi_local.h"
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,16 +10,48 @@
 #include "lwip/sockets.h"
 #include "web_assets.h"
 
+#ifndef VOICE_TOKEN
+#define VOICE_TOKEN ""
+#endif
+
 extern int CarSetWheels(int left, int right, int fast);
 extern void CarWifiStop(void);
 static int fastMode;
 static unsigned owner, serialNo, lastSeq, refreshed;
 
 #define VOICE_STOP_ID 24u
-#define VOICE_TASK_TTL_SECONDS 1u
+#define VOICE_TASK_TTL_SECONDS 2u
+#define VOICE_MAILBOX 4u
 
-/* Only the Wi-Fi server thread accesses this mailbox. Zero means empty. */
-static unsigned pendingVoiceId, voiceReceivedAt;
+/* Only the Wi-Fi server thread touches this mailbox. */
+static struct {
+    unsigned id;
+    unsigned event;
+    uint32_t at;
+} voiceQueue[VOICE_MAILBOX];
+static unsigned voiceHead, voiceCount, voiceLastEvent, voiceLastId;
+static uint32_t voiceLastPoll;
+
+static bool voice_polling(uint32_t now)
+{
+    return voiceLastPoll != 0 && now - voiceLastPoll < osKernelGetTickFreq() * 2;
+}
+
+static bool voice_has_stop(void)
+{
+    for (unsigned i = 0; i < voiceCount; ++i) {
+        if (voiceQueue[(voiceHead + i) % VOICE_MAILBOX].id == VOICE_STOP_ID) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void voice_flush(void)
+{
+    voiceHead = 0;
+    voiceCount = 0;
+}
 
 static int write_all(int fd, const void *data, unsigned len)
 {
@@ -39,10 +72,12 @@ static void reply(int fd,const char *status,const char *type,const void *body,un
     if(n>0 && (unsigned)n<sizeof(head) && !write_all(fd,head,(unsigned)n)) write_all(fd,body,size);
 }
 
-static void expire_voice_task(unsigned now)
+static void expire_voice_tasks(uint32_t now)
 {
-    if (pendingVoiceId && now - voiceReceivedAt >= osKernelGetTickFreq() * VOICE_TASK_TTL_SECONDS) {
-        pendingVoiceId = 0;
+    uint32_t ttl = osKernelGetTickFreq() * VOICE_TASK_TTL_SECONDS;
+    while (voiceCount && now - voiceQueue[voiceHead].at >= ttl) {
+        voiceHead = (voiceHead + 1) % VOICE_MAILBOX;
+        --voiceCount;
     }
 }
 
@@ -51,15 +86,15 @@ static void control(int fd,const char *cmd)
     unsigned now=osKernelGetTickCount(), token, seq;
     int l,r,used=0,ok=1;
     char result[96]="{}";
-    expire_voice_task(now);
+    expire_voice_tasks(now);
     if(owner && (unsigned)(now-refreshed)>=osKernelGetTickFreq()*6/10) {
         owner=0; CarWifiStop();
     }
     if(!strcmp(cmd,"status")) {
-        snprintf(result,sizeof(result),"{\"version\":\"v12\",\"busy\":%s}",owner?"true":"false");
+        snprintf(result,sizeof(result),"{\"version\":\"v12\",\"voice\":\"v13\",\"busy\":%s}",owner?"true":"false");
     } else if(!strcmp(cmd,"stop")) {
         owner=0; CarWifiStop();
-    } else if((!strcmp(cmd,"arm") || !strcmp(cmd,"arm-fast")) && !owner && pendingVoiceId != VOICE_STOP_ID) {
+    } else if((!strcmp(cmd,"arm") || !strcmp(cmd,"arm-fast")) && !owner && !voice_has_stop()) {
         if(!++serialNo) ++serialNo;
         fastMode=!strcmp(cmd,"arm-fast"); owner=serialNo; lastSeq=0; refreshed=now;
         snprintf(result,sizeof(result),"{\"session\":\"%u\"}",owner);
@@ -68,7 +103,9 @@ static void control(int fd,const char *cmd)
               l>=-30 && l<=30 && r>=-30 && r<=30 && !CarSetWheels(l,r,fastMode)) {
         lastSeq=seq; refreshed=now;
     } else {
-        ok=0; strcpy(result,"{\"error\":\"Release controls and retry\"}");
+        ok=0;
+        const char *code = voice_has_stop() ? "stop_pending" : (owner ? "busy" : "rejected");
+        snprintf(result,sizeof(result),"{\"error\":\"Release controls and retry\",\"code\":\"%s\"}",code);
     }
     reply(fd,ok?"200 OK":"409 Conflict","application/json",result,strlen(result));
 }
@@ -79,62 +116,119 @@ static void no_content(int fd)
     write_all(fd, response, sizeof(response) - 1);
 }
 
-static unsigned voice_command_id(const char *body)
+static bool voice_fields(const char *body, unsigned *id, unsigned *event)
 {
     const char whitespace[] = " \t\r\n";
     const char key[] = "\"command_id\"";
+    const char eventKey[] = "\"event_id\"";
     body += strspn(body, whitespace);
-    if (*body++ != '{') return 0;
+    if (*body++ != '{') return false;
     body += strspn(body, whitespace);
-    if (strncmp(body, key, sizeof(key) - 1) != 0) return 0;
+    if (strncmp(body, key, sizeof(key) - 1) != 0) return false;
     body += sizeof(key) - 1;
     body += strspn(body, whitespace);
-    if (*body++ != ':') return 0;
+    if (*body++ != ':') return false;
     body += strspn(body, whitespace);
-    if (*body < '1' || *body > '9') return 0;
+    if (*body < '1' || *body > '9') return false;
 
-    unsigned id = 0;
+    unsigned value = 0;
     while (*body >= '0' && *body <= '9') {
-        id = id * 10u + (unsigned)(*body++ - '0');
-        if (id > 255) return 0;
+        value = value * 10u + (unsigned)(*body++ - '0');
+        if (value > 255) return false;
     }
+    *id = value;
+    *event = 0;
     body += strspn(body, whitespace);
-    if (*body++ != '}') return 0;
-    return body[strspn(body, whitespace)] == '\0' ? id : 0;
+    if (*body == ',') {
+        ++body;
+        body += strspn(body, whitespace);
+        if (strncmp(body, eventKey, sizeof(eventKey) - 1) != 0) return false;
+        body += sizeof(eventKey) - 1;
+        body += strspn(body, whitespace);
+        if (*body++ != ':') return false;
+        body += strspn(body, whitespace);
+        if (*body < '0' || *body > '9') return false;
+        unsigned sequence = 0;
+        while (*body >= '0' && *body <= '9') {
+            sequence = sequence * 10u + (unsigned)(*body++ - '0');
+            if (sequence > 0xFFFFFFu) return false;
+        }
+        *event = sequence;
+        body += strspn(body, whitespace);
+    }
+    if (*body++ != '}') return false;
+    return body[strspn(body, whitespace)] == '\0';
 }
 
-static void accept_voice_task(int fd, unsigned id)
+static void accept_voice_task(int fd, unsigned id, unsigned event)
 {
     if (!id) {
         reply(fd, "400 Bad Request", "application/json", "{}", 2);
         return;
     }
-
-    unsigned now = osKernelGetTickCount();
-    expire_voice_task(now);
+    uint32_t now = osKernelGetTickCount();
+    expire_voice_tasks(now);
     if (id == VOICE_STOP_ID) {
         owner = 0;
         CarWifiStop();
-    } else if (pendingVoiceId == VOICE_STOP_ID) {
+        voice_flush();
+    } else if (voice_has_stop()) {
         reply(fd, "409 Conflict", "application/json", "{}", 2);
         return;
     }
-    pendingVoiceId = id;
-    voiceReceivedAt = now;
-    no_content(fd);
+    if (event && event == voiceLastEvent) {
+        const char result[] = "{\"queued\":0,\"duplicate\":1}";
+        reply(fd, "200 OK", "application/json", result, sizeof(result) - 1);
+        return;
+    }
+    if (event) {
+        voiceLastEvent = event;
+    }
+    if (voiceCount == VOICE_MAILBOX) {
+        voiceHead = (voiceHead + 1) % VOICE_MAILBOX;
+        --voiceCount;
+    }
+    unsigned slot = (voiceHead + voiceCount) % VOICE_MAILBOX;
+    voiceQueue[slot].id = id;
+    voiceQueue[slot].event = event;
+    voiceQueue[slot].at = now;
+    ++voiceCount;
+    voiceLastId = id;
+
+    char result[72];
+    snprintf(result, sizeof(result), "{\"queued\":%u,\"polling\":%s}",
+             voiceCount, voice_polling(now) ? "true" : "false");
+    reply(fd, "200 OK", "application/json", result, strlen(result));
 }
 
 static void take_voice_task(int fd)
 {
-    expire_voice_task(osKernelGetTickCount());
-    if (!pendingVoiceId) {
+    uint32_t now = osKernelGetTickCount();
+    voiceLastPoll = now;
+    expire_voice_tasks(now);
+    if (!voiceCount) {
         no_content(fd);
         return;
     }
+    unsigned id = voiceQueue[voiceHead].id;
+    unsigned event = voiceQueue[voiceHead].event;
+    voiceHead = (voiceHead + 1) % VOICE_MAILBOX;
+    --voiceCount;
 
-    char result[24];
-    snprintf(result, sizeof(result), "{\"command_id\":%u}", pendingVoiceId);
-    pendingVoiceId = 0;
+    char result[64];
+    snprintf(result, sizeof(result), "{\"command_id\":%u,\"event_id\":%u}", id, event);
+    reply(fd, "200 OK", "application/json", result, strlen(result));
+}
+
+static void voice_status(int fd)
+{
+    uint32_t now = osKernelGetTickCount();
+    expire_voice_tasks(now);
+    char result[112];
+    snprintf(result, sizeof(result),
+             "{\"version\":\"v13\",\"queue\":%u,\"polling\":%s,\"owner\":%s,\"last_id\":%u}",
+             voiceCount, voice_polling(now) ? "true" : "false",
+             owner ? "true" : "false", voiceLastId);
     reply(fd, "200 OK", "application/json", result, strlen(result));
 }
 
@@ -152,11 +246,14 @@ static void handle(int fd)
     int isControl = !strncmp(buf, "POST /control HTTP/", 19);
     int isVoice = !strncmp(buf, "POST /voice/command HTTP/", 25);
     int isTake = !strncmp(buf, "GET /tasks/next HTTP/", 21);
+    int isVoiceStatus = !strncmp(buf, "GET /voice/status HTTP/", 23);
     if(!strncmp(buf,"GET / HTTP/",11))reply(fd,"200 OK","text/html; charset=utf-8",page,sizeof(page));
     else if(!strncmp(buf,"GET /style.css HTTP/",20))reply(fd,"200 OK","text/css",style,sizeof(style));
     else if(!strncmp(buf,"GET /app.js HTTP/",17))reply(fd,"200 OK","application/javascript",script,sizeof(script));
+    else if(isVoiceStatus) voice_status(fd);
     else if(isControl || isVoice || isTake) {
         int length=-1,allowed=0,isJson=0;
+        int tokenOk = VOICE_TOKEN[0] == '\0';
         char *body=end+4;
         for(char *line=strstr(buf,"\r\n")+2;line<end;) {
             char *next=strstr(line,"\r\n"); if(!next)return;
@@ -168,6 +265,11 @@ static void handle(int fd)
                          ? (int)value : -1;
             }
             if(!strcasecmp(line,"X-Car-Control: 1"))allowed=1;
+            if(!strncasecmp(line,"X-Voice-Token:",14)) {
+                const char *value = line + 14;
+                value += strspn(value, " \t");
+                tokenOk = !strcmp(value, VOICE_TOKEN);
+            }
             if(!strncasecmp(line,"Content-Type:",13)) {
                 const char *type = line + 13;
                 type += strspn(type, " \t");
@@ -181,9 +283,13 @@ static void handle(int fd)
             else reply(fd, "403 Forbidden", "application/json", "{}", 2);
             return;
         }
+        if (isVoice && !tokenOk) {
+            reply(fd, "403 Forbidden", "application/json", "{}", 2);
+            return;
+        }
         if (isControl && !allowed) return;
         if ((isVoice && !isJson) || length < 1 || body - buf + length >= (int)sizeof(buf)) {
-            if (isVoice) accept_voice_task(fd, 0);
+            if (isVoice) accept_voice_task(fd, 0, 0);
             return;
         }
         while(n<body-buf+length){
@@ -191,7 +297,11 @@ static void handle(int fd)
         }
         body[length]=0;
         if (isVoice) {
-            accept_voice_task(fd, memchr(body, '\0', length) ? 0 : voice_command_id(body));
+            unsigned id = 0, event = 0;
+            if (memchr(body, '\0', length) || !voice_fields(body, &id, &event)) {
+                id = 0;
+            }
+            accept_voice_task(fd, id, event);
         } else {
             control(fd,body);
         }

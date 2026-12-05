@@ -9,13 +9,18 @@
 #include "wifiiot_i2c.h"
 #include "wifiiot_i2c_ex.h"
 #include "command.h"
+#include "config.h"
 #include "remote.h"
+#include "voice_control.h"
 
 #define VOICE_I2C_BUS WIFI_IOT_I2C_IDX_1
 #define VOICE_I2C_BAUDRATE 100000u
 #define DF2301Q_ADDRESS_7BIT 0x64u
 #define DF2301Q_CMD_ID_REGISTER 0x02u
 #define DF2301Q_PLAY_ID_REGISTER 0x03u
+#define DF2301Q_MUTE_REGISTER 0x04u
+#define DF2301Q_VOLUME_REGISTER 0x05u
+#define DF2301Q_WAKE_TIME_REGISTER 0x06u
 #define DF2301Q_WAKE_ID 1u
 
 static unsigned int InitVoiceI2c(void)
@@ -34,6 +39,51 @@ static unsigned int InitVoiceI2c(void)
         return result;
     }
     return I2cInit(VOICE_I2C_BUS, VOICE_I2C_BAUDRATE);
+}
+
+static bool WriteRegister(unsigned char registerAddress, unsigned char value)
+{
+    unsigned char payload[] = { registerAddress, value };
+    const WifiIotI2cData request = {
+        .sendBuf = payload,
+        .sendLen = sizeof(payload),
+    };
+    unsigned int result = I2cWrite(VOICE_I2C_BUS, DF2301Q_ADDRESS_7BIT << 1, &request);
+    if (result != WIFI_IOT_SUCCESS) {
+        printf("[VOICE] register 0x%02X write error=0x%08X\r\n", registerAddress, result);
+        return false;
+    }
+    return true;
+}
+
+static bool ReadRegister(unsigned char registerAddress, unsigned char *value)
+{
+    const WifiIotI2cData transfer = {
+        .sendBuf = &registerAddress,
+        .sendLen = 1,
+        .receiveBuf = value,
+        .receiveLen = 1,
+    };
+    return I2cWriteread(VOICE_I2C_BUS, DF2301Q_ADDRESS_7BIT << 1, &transfer) == WIFI_IOT_SUCCESS;
+}
+
+static void ConfigureModule(void)
+{
+    /* Un-mute explicitly: an earlier experiment must not leave the speaker silent. */
+    WriteRegister(DF2301Q_MUTE_REGISTER, 0);
+    WriteRegister(DF2301Q_VOLUME_REGISTER, VOICE_VOLUME);
+    WriteRegister(DF2301Q_WAKE_TIME_REGISTER, VOICE_WAKE_SECONDS);
+    unsigned char volume = 0;
+    if (ReadRegister(DF2301Q_VOLUME_REGISTER, &volume)) {
+        printf("[VOICE] volume=%u (set %u) wake=%us\r\n", volume, VOICE_VOLUME, VOICE_WAKE_SECONDS);
+    } else {
+        printf("[VOICE] volume readback failed; set %u wake=%us\r\n", VOICE_VOLUME, VOICE_WAKE_SECONDS);
+    }
+#if VOICE_BOOT_PROMPT
+    osDelay(VoiceTicks(300));
+    WriteRegister(DF2301Q_PLAY_ID_REGISTER, DF2301Q_WAKE_ID);
+    printf("[VOICE] boot prompt\r\n");
+#endif
 }
 
 static bool InitWakeButton(void)
@@ -77,6 +127,7 @@ static void VoiceTask(void *argument)
         printf("[VOICE] I2C init error=0x%08X\r\n", result);
         return;
     }
+    ConfigureModule();
 
     unsigned char registerAddress = DF2301Q_CMD_ID_REGISTER;
     unsigned char commandId = 0;
@@ -128,10 +179,23 @@ static void VoiceTask(void *argument)
                 printf("[VOICE] I2C read error=0x%08X\r\n", result);
             }
         } else {
-            VoiceCommandObserve(commandId);
             if (commandId != lastId) {
-                printf("[VOICE] ID=%u\r\n", (unsigned int)commandId);
                 lastId = commandId;
+                printf("[VOICE] ID=%u\r\n", (unsigned int)commandId);
+#if VOICE_REPLY_AUDIO
+                /* The module only speaks when told; play its reply for this ID. */
+                if (commandId != 0 && commandId != DF2301Q_WAKE_ID) {
+                    WriteRegister(DF2301Q_PLAY_ID_REGISTER, commandId);
+                }
+#endif
+                /* Basic actions are executed here; everything else goes to the PC.
+                 * Stop is both executed (abort local pulse) and reported. */
+                bool local = VoiceLocalWants(commandId);
+                if (VoiceCommandObserve(commandId, !local)) {
+                    if (local || commandId == 24) {
+                        VoiceLocalDispatch(commandId);
+                    }
+                }
             }
         }
         lastError = result;
@@ -141,6 +205,7 @@ static void VoiceTask(void *argument)
 
 static void StartVoiceReader(void)
 {
+    VoiceLocalStart();
     VoiceRemoteStart();
     const osThreadAttr_t attributes = {
         .name = "VoiceReader",

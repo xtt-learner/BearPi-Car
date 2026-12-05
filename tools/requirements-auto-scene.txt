@@ -1,0 +1,5 @@
+-r requirements-vision.txt
+numpy>=1.26
+scipy>=1.11
+pycolmap==3.11.1
+opencv-contrib-python-headless>=4.10,<5

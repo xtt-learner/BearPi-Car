@@ -3,62 +3,79 @@
 import argparse
 import json
 from pathlib import Path
+from functools import lru_cache
 
 DETECTOR = "IDEA-Research/grounding-dino-tiny"
 SEGMENTER = "facebook/sam2.1-hiera-tiny"
 COLORS = [(40, 170, 255), (255, 95, 105), (60, 200, 120), (240, 170, 45)]
 
 
+class TabletopPredictor:
+    """Load DINO and SAM once and reuse them across registered photographs."""
+
+    def __init__(self, device="auto", local_files_only=True):
+        import torch
+        from transformers import (AutoModelForZeroShotObjectDetection, AutoProcessor,
+                                  Sam2Model, Sam2Processor)
+        self.device = "cuda" if device == "auto" and torch.cuda.is_available() else device
+        if self.device == "auto":
+            self.device = "cpu"
+        if self.device not in ("cpu", "cuda"):
+            raise ValueError("Device must be auto, cpu or cuda")
+        if self.device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable in this PyTorch environment")
+        options = {"local_files_only": local_files_only}
+        detector_source, segmenter_source = DETECTOR, SEGMENTER
+        if local_files_only:
+            from huggingface_hub import snapshot_download
+            # Some Transformers processor discovery paths still issue HEAD
+            # requests for repo IDs despite local_files_only. Resolve the cache
+            # first and pass filesystem paths through every loader instead.
+            # A missing snapshot fails immediately, without network retries.
+            detector_source = snapshot_download(DETECTOR, local_files_only=True)
+            segmenter_source = snapshot_download(SEGMENTER, local_files_only=True)
+        self.model_sources = {"detector": str(detector_source), "segmenter": str(segmenter_source)}
+        self.detector_processor = AutoProcessor.from_pretrained(detector_source, **options)
+        self.detector = AutoModelForZeroShotObjectDetection.from_pretrained(
+            detector_source, use_safetensors=True, disable_custom_kernels=True, **options
+        ).to(self.device).eval()
+        self.mask_processor = Sam2Processor.from_pretrained(segmenter_source, **options)
+        self.segmenter = Sam2Model.from_pretrained(
+            segmenter_source, use_safetensors=True, **options).to(self.device).eval()
+
+    def segment(self, image, prompt, box_threshold=0.4, text_threshold=0.3):
+        import torch
+        processor = self.detector_processor
+        inputs = processor(images=image, text=prompt, return_tensors="pt").to(self.device)
+        with torch.inference_mode():
+            predictions = self.detector(**inputs)
+            detections = processor.post_process_grounded_object_detection(
+                predictions, inputs.input_ids, threshold=box_threshold,
+                text_threshold=text_threshold, target_sizes=[(image.height, image.width)])[0]
+        boxes = detections["boxes"].cpu().tolist()
+        if not boxes:
+            return []
+        labels, scores = detections["text_labels"], detections["scores"].cpu().tolist()
+        inputs = self.mask_processor(images=image, input_boxes=[boxes], return_tensors="pt").to(self.device)
+        with torch.inference_mode():
+            outputs = self.segmenter(**inputs, multimask_output=False)
+            masks = self.mask_processor.post_process_masks(
+                outputs.pred_masks.cpu(), inputs["original_sizes"].cpu())[0][:, 0]
+        return list(zip(labels, scores, boxes, masks.numpy(), strict=True))
+
+
+@lru_cache(maxsize=2)
+def get_predictor(device="auto", local_files_only=True):
+    return TabletopPredictor(device, local_files_only)
+
+
 def segment(image, prompt, device, box_threshold, text_threshold):
-    import torch
-    from transformers import (
-        AutoModelForZeroShotObjectDetection,
-        AutoProcessor,
-        Sam2Model,
-        Sam2Processor,
-    )
-
-    if device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA is unavailable in this PyTorch environment")
-
-    print(f"Detecting on {device} with {DETECTOR}", flush=True)
-    processor = AutoProcessor.from_pretrained(DETECTOR)
-    detector = AutoModelForZeroShotObjectDetection.from_pretrained(
-        DETECTOR, use_safetensors=True, disable_custom_kernels=True
-    ).to(device).eval()
-    inputs = processor(images=image, text=prompt, return_tensors="pt").to(device)
-    with torch.inference_mode():
-        predictions = detector(**inputs)
-        detections = processor.post_process_grounded_object_detection(
-            predictions,
-            inputs.input_ids,
-            threshold=box_threshold,
-            text_threshold=text_threshold,
-            target_sizes=[(image.height, image.width)],
-        )[0]
-
-    boxes = detections["boxes"].cpu().tolist()
-    if not boxes:
-        return []
-
-    labels = detections["text_labels"]
-    scores = detections["scores"].cpu().tolist()
-    del detector, inputs, predictions, detections
-
-    print(f"Segmenting {len(boxes)} detection(s) with {SEGMENTER}", flush=True)
-    processor = Sam2Processor.from_pretrained(SEGMENTER)
-    model = Sam2Model.from_pretrained(SEGMENTER, use_safetensors=True).to(device).eval()
-    inputs = processor(images=image, input_boxes=[boxes], return_tensors="pt").to(device)
-    with torch.inference_mode():
-        outputs = model(**inputs, multimask_output=False)
-        masks = processor.post_process_masks(
-            outputs.pred_masks.cpu(), inputs["original_sizes"].cpu()
-        )[0][:, 0]
-
-    return list(zip(labels, scores, boxes, masks.numpy(), strict=True))
+    # Keep the original single-image CLI/API's explicit download behavior.
+    return get_predictor(device, local_files_only=False).segment(
+        image, prompt, box_threshold, text_threshold)
 
 
-def write_results(output_dir, image, image_name, prompt, device, detections):
+def write_results(output_dir, image, image_name, prompt, device, detections, inference_passes=None):
     from PIL import Image, ImageDraw
 
     output_dir.mkdir(parents=True, exist_ok=False)
@@ -98,13 +115,15 @@ def write_results(output_dir, image, image_name, prompt, device, detections):
         "image": image_name,
         "width": image.width,
         "height": image.height,
-        "pixel_coordinates": "EXIF-oriented input image, origin at top left",
+        "pixel_coordinates": "Input image pixels, origin at top left",
         "prompt": prompt,
         "device": device,
         "detector": DETECTOR,
         "segmenter": SEGMENTER,
         "instances": instances,
     }
+    if inference_passes is not None:
+        metadata["inference_passes"] = inference_passes
     (output_dir / "results.json").write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

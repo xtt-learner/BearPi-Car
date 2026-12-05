@@ -1,0 +1,11 @@
+const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),path=require('node:path');
+const source=fs.readFileSync(path.join(__dirname,'../dashboard/dashboard.js'),'utf8');
+const body=source.match(/function departureReason\([\s\S]*?\n\}/)?.[0];
+assert.ok(body);const sandbox={};vm.runInNewContext(body+';this.reason=departureReason;',sandbox);
+assert.match(sandbox.reason({disconnected:true,unavailable:true}),/尚未连通小车/);
+assert.match(sandbox.reason({unavailable:true}),/实测运动速度/);
+assert.match(sandbox.reason({inactive:true,disconnected:true}),/导航场景/);
+assert.match(sandbox.reason({stale:true}),/已变更/);
+assert.match(sandbox.reason({unconfirmed:true}),/勾选/);
+assert.equal(sandbox.reason({}),'');
+console.log('Departure reasons: 6 checks passed');

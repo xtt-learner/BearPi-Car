@@ -9,3 +9,7 @@ voice_remote/out/
 *.bin
 node_modules/
 /local_reconstructions/
+/local_runtime/
+
+# Local firmware builds and their machine-specific manifests.
+/firmware/out/

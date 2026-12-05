@@ -1,6 +1,7 @@
 """Stage browser uploads and manage one local PyCOLMAP worker at a time."""
 
 import json
+import math
 from pathlib import Path
 import re
 from shutil import rmtree
@@ -10,6 +11,7 @@ from threading import Lock
 from uuid import uuid4
 
 from reconstruct_scene import STAGES
+from target_catalogue import complete_target_catalogue
 
 
 MAX_PHOTOS = 40
@@ -38,6 +40,23 @@ def stage_photos(workspace, stream, manifest_size, total_size):
         if not isinstance(photos, list) or not 2 <= len(photos) <= MAX_PHOTOS:
             raise ValueError("请选择 2–40 张照片。")
         name = manifest["name"]
+        auto_targets = manifest.get("auto_targets", True)
+        if type(auto_targets) is not bool:
+            raise ValueError("自动标注选项无效。")
+        options = {"marker_size_cm": manifest.get("marker_size_cm", 5.0),
+                   "car_width_cm": manifest.get("car_width_cm", 12.2),
+                   "car_length_cm": manifest.get("car_length_cm", manifest.get("car_width_cm",12.2))}
+        for key, value in options.items():
+            if type(value) not in (int, float) or not math.isfinite(value) or not 1 <= value <= 50:
+                raise ValueError("定位码尺寸和小车宽度必须是 1–50 cm 的有限数值。")
+        options["car_shape"] = manifest.get("car_shape", "circle")
+        if options["car_shape"] not in ("circle", "rectangle"):
+            raise ValueError("车身形状必须是圆形或矩形。")
+        options["table_support_mode"] = manifest.get("table_support_mode","observed_only")
+        if options["table_support_mode"] not in ("observed_only","flat_tabletop"):
+            raise ValueError("桌面模式无效。")
+        options["cup_action"]=manifest.get("cup_action","approach")
+        if options["cup_action"] not in ("approach","contact"):raise ValueError("杯子任务无效。")
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             raise ValueError("文件夹名称无效。")
         entries = []
@@ -79,7 +98,8 @@ def stage_photos(workspace, stream, manifest_size, total_size):
                 photo.write(chunk)
                 remaining -= len(chunk)
     (workspace / "inputs.json").write_text(
-        json.dumps({"name": name.strip(), "images": filenames}, ensure_ascii=False), encoding="utf-8",
+        json.dumps({"name": name.strip(), "images": filenames, "auto_targets": auto_targets, **options},
+                   ensure_ascii=False), encoding="utf-8",
     )
     train_gs = manifest.get("train_gs", False)
     if type(train_gs) is not bool:
@@ -98,6 +118,43 @@ class ReconstructionJobs:
         self.workspace = None
         self.process = None
         self.closed = False
+        self._restore_completed()
+
+    def _restore_completed(self):
+        """Keep the user's last finished upload visible after a backend restart."""
+        results = sorted(self.root.glob("*/result.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for record in results:
+            workspace = record.parent
+            if not re.fullmatch(r"[0-9a-f]{32}", workspace.name):
+                continue
+            try:
+                result = json.loads(record.read_text(encoding="utf-8"))
+                inputs = json.loads((workspace / "inputs.json").read_text(encoding="utf-8"))
+                if not result.get("points") or not (workspace / "scene.ply").is_file():
+                    continue
+                self.workspace = workspace
+                self.job = dict(result, id=workspace.name, name=inputs["name"], photos=len(inputs["images"]),
+                                state="completed", cloud_url=f"/reconstruction/{workspace.name}/scene.ply")
+                self._attach_semantics(result)
+                return
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+
+    def _attach_semantics(self, result):
+        if result.get("gs_ready"):
+            self.job["gs_url"] = f"/reconstruction/{self.job['id']}/gaussians.ply"
+        metadata = self.workspace / "semantic_scene.json"
+        if metadata.is_file():
+            try:
+                semantic = json.loads(metadata.read_text(encoding="utf-8"))
+                semantic["targets"] = complete_target_catalogue(semantic)
+                semantic.pop("navigation_grid", None)
+                semantic.update(cloud_url=self.job["cloud_url"], point_cloud_url=self.job["cloud_url"])
+                if self.job.get("gs_url"):
+                    semantic.update(gs_url=self.job["gs_url"], gs_camera=result.get("gs_camera"))
+                self.job["semantic_scene"] = semantic
+            except (OSError, ValueError, TypeError, AttributeError):
+                self.job["semantics_error"] = "自动标注结果无法读取，请检查任务日志。"
 
     def start(self, stream, manifest_size, total_size):
         with self.lock:
@@ -113,6 +170,14 @@ class ReconstructionJobs:
         try:
             name, photo_count, train_gs = stage_photos(workspace, stream, manifest_size, total_size)
             command = [sys.executable, "-B", str(WORKER), str(workspace), "--device", self.device]
+            settings = json.loads((workspace / "inputs.json").read_text(encoding="utf-8"))
+            if settings["auto_targets"]:
+                command += ["--auto-targets", "--marker-size-cm", str(settings["marker_size_cm"]),
+                            "--car-width-cm", str(settings["car_width_cm"]),
+                            "--car-length-cm", str(settings["car_length_cm"]),
+                            "--car-shape", settings["car_shape"],
+                            "--table-support-mode", settings["table_support_mode"],
+                            "--cup-action",settings["cup_action"]]
             if train_gs:
                 if self.brush is None:
                     raise UploadError(503, "后端未配置 Brush，请用 --brush 指定训练程序。")
@@ -160,8 +225,7 @@ class ReconstructionJobs:
                 result, state="completed",
                 cloud_url=f"/reconstruction/{self.job['id']}/scene.ply",
             )
-            if result.get("gs_ready"):
-                self.job["gs_url"] = f"/reconstruction/{self.job['id']}/gaussians.ply"
+            self._attach_semantics(result)
         else:
             self.job.update(state="failed", error=result.get("error", "重建进程失败，请查看 reconstruction.log。"))
         return self.job.copy()
@@ -174,6 +238,30 @@ class ReconstructionJobs:
             if (workspace / "result.json").is_file() and cloud.is_file():
                 return cloud
         return None
+
+    def scene_for(self, job_id):
+        """Load only a completed, locally generated job; no user-supplied file paths."""
+        if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            raise UploadError(404, "重建任务不存在。")
+        workspace = self.root / job_id
+        with self.lock:
+            current = self._status()
+            if current.get("id") == job_id and current["state"] != "completed":
+                raise UploadError(409, "请等待自动标注和重建完成。")
+            try:
+                result = json.loads((workspace / "result.json").read_text(encoding="utf-8"))
+                semantic = json.loads((workspace / "semantic_scene.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise UploadError(404, "此任务尚无自动标注场景。") from exc
+            if not result.get("points") or not (workspace / "scene.ply").is_file():
+                raise UploadError(409, "场景重建尚未完成。")
+            semantic.update(cloud_url=f"/reconstruction/{job_id}/scene.ply",
+                            point_cloud_url=f"/reconstruction/{job_id}/scene.ply", job_id=job_id)
+            semantic["targets"] = complete_target_catalogue(semantic)
+            gs = workspace / "gaussians.ply"
+            if result.get("gs_ready") and gs.is_file():
+                semantic.update(gs_url=f"/reconstruction/{job_id}/gaussians.ply", gs_camera=result["gs_camera"])
+            return semantic, workspace / "scene.ply", gs if result.get("gs_ready") and gs.is_file() else None
 
     def close(self):
         with self.lock:

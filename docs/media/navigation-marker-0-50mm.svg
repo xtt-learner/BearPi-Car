@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="90mm" height="112mm" viewBox="0 0 90 112">
+<title>Navigation ArUco 0, DICT_4X4_50, 50 mm black-square side</title>
+<desc>Print at actual size, 100 percent scale. White quiet border 6 mm. Top edge toward car front.
+Marker center vertically over axle midpoint; keep parallel to driving surface. Calibration ruler 10 mm.</desc>
+<rect width="90" height="112" fill="white"/>
+<g fill="black" font-family="Arial,sans-serif" text-anchor="middle">
+<text x="45" y="5" font-size="3.3">CAR FRONT</text>
+<path d="M45 8 L39 15 H43 V19 H47 V15 H51 Z"/>
+</g>
+<!-- White quiet zone: x=14..76, y=21..83. Keep free of marks. -->
+<g fill="black" shape-rendering="crispEdges">
+<rect x="20.0000000000" y="27.0000000000" width="8.3333333333" height="8.3333333333"/>
+<rect x="28.3333333333" y="27.0000000000" width="8.3333333333" height="8.3333333333"/>
+<rect x="36.6666666667" y="27.0000000000" width="8.3333333333" height="8.3333333333"/>
+<rect x="45.0000000000" y="27.0000000000" width="8.3333333333" height="8.3333333333"/>
+<rect x="53.3333333333" y="27.0000000000" width="8.3333333333" height="8.3333333333"/>
+<rect x="61.6666666667" y="27.0000000000" width="8.3333333333" height="8.3333333333"/>
+<rect x="20.0000000000" y="35.3333333333" width="8.3333333333" height="8.3333333333"/>
+<rect x="36.6666666667" y="35.3333333333" width="8.3333333333" height="8.3333333333"/>
+<rect x="61.6666666667" y="35.3333333333" width="8.3333333333" height="8.3333333333"/>
+<rect x="20.0000000000" y="43.6666666667" width="8.3333333333" height="8.3333333333"/>
+<rect x="28.3333333333" y="43.6666666667" width="8.3333333333" height="8.3333333333"/>
+<rect x="45.0000000000" y="43.6666666667" width="8.3333333333" height="8.3333333333"/>
+<rect x="61.6666666667" y="43.6666666667" width="8.3333333333" height="8.3333333333"/>
+<rect x="20.0000000000" y="52.0000000000" width="8.3333333333" height="8.3333333333"/>
+<rect x="28.3333333333" y="52.0000000000" width="8.3333333333" height="8.3333333333"/>
+<rect x="36.6666666667" y="52.0000000000" width="8.3333333333" height="8.3333333333"/>
+<rect x="61.6666666667" y="52.0000000000" width="8.3333333333" height="8.3333333333"/>
+<rect x="20.0000000000" y="60.3333333333" width="8.3333333333" height="8.3333333333"/>
+<rect x="28.3333333333" y="60.3333333333" width="8.3333333333" height="8.3333333333"/>
+<rect x="36.6666666667" y="60.3333333333" width="8.3333333333" height="8.3333333333"/>
+<rect x="53.3333333333" y="60.3333333333" width="8.3333333333" height="8.3333333333"/>
+<rect x="61.6666666667" y="60.3333333333" width="8.3333333333" height="8.3333333333"/>
+<rect x="20.0000000000" y="68.6666666667" width="8.3333333333" height="8.3333333333"/>
+<rect x="28.3333333333" y="68.6666666667" width="8.3333333333" height="8.3333333333"/>
+<rect x="36.6666666667" y="68.6666666667" width="8.3333333333" height="8.3333333333"/>
+<rect x="45.0000000000" y="68.6666666667" width="8.3333333333" height="8.3333333333"/>
+<rect x="53.3333333333" y="68.6666666667" width="8.3333333333" height="8.3333333333"/>
+<rect x="61.6666666667" y="68.6666666667" width="8.3333333333" height="8.3333333333"/>
+</g>
+<g fill="black" font-family="Arial,sans-serif" text-anchor="middle">
+<text x="45" y="89" font-size="3.2">ID 0 / DICT_4X4_50</text>
+<text x="45" y="94" font-size="3">BLACK SQUARE: 50 x 50 mm</text>
+<text x="45" y="99" font-size="2.7">PRINT AT 100% / ACTUAL SIZE</text>
+<text x="45" y="110" font-size="2.7">RULER: 10 mm</text>
+</g>
+<path d="M40 102 V106 M40 104 H50 M50 102 V106" stroke="black" stroke-width="0.25" fill="none"/>
+</svg>

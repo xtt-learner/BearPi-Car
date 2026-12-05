@@ -11,6 +11,8 @@ from run_car_route import load_route
 DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
 DEMO_SCENE = DASHBOARD / "demo" / "scene.json"
 ASSETS = {
+    "/favicon.ico": ("navigation.ico", "image/x-icon"),
+    "/navigation-marker.svg": ("../docs/media/navigation-marker-0-50mm.svg", "image/svg+xml"),
     "/": ("index.html", "text/html; charset=utf-8"),
     "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
     "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),

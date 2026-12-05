@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "defaults": { "level": 20, "ms": 500 },
+  "commands": {
+    "22": { "do": "forward", "ms": 500 },
+    "23": { "do": "backward", "ms": 500 },
+    "24": { "do": "stop" },
+    "5": { "do": "turn", "deg": 30 },
+    "6": { "do": "turn", "deg": -30 },
+    "7": { "do": "target", "target": "blue_cup" },
+    "8": { "do": "target", "target": "figurine" },
+    "9": { "do": "home" },
+    "10": {
+      "do": "macro",
+      "steps": [
+        { "do": "turn", "deg": 90 },
+        { "do": "forward", "ms": 400 },
+        { "do": "stop" }
+      ]
+    },
+    "11": { "do": "fast" },
+    "12": { "do": "level", "delta": 5 }
+  }
+}

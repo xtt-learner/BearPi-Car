@@ -3,6 +3,7 @@ static_library("voice_id_reader") {
     "command.c",
     "main.c",
     "remote.c",
+    "voice_control.c",
     "voice_http.c",
   ]
   include_dirs = [

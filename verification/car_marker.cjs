@@ -1,0 +1,25 @@
+// Pure display checks: no browser, board or network connection.
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const source = fs.readFileSync(path.join(__dirname, '../dashboard/dashboard.js'), 'utf8');
+const body = source.match(/function sceneCarPose\(currentScene\) \{[\s\S]*?\n\}/)?.[0];
+assert.ok(body, 'The car pose must be independent of target selection and route availability');
+const sandbox = {};
+vm.runInNewContext(`const isPoint = p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite);
+const hasPose = g => ['start','front','up'].every(k => isPoint(g?.[k]));
+${body}; this.readPose = sceneCarPose;`, sandbox);
+const pose = {start:[1,2,0], front:[1,3,0], up:[0,0,1]};
+const read = x => JSON.parse(JSON.stringify(sandbox.readPose(x)));
+assert.equal(read({calibration:{state:'failed'}, geometry:pose}), null);
+assert.equal(read({}), null);
+const calibrated = {calibration:{state:'ready', geometry:pose, marker:{center:[1,2,5]}}, targets:[]};
+assert.deepEqual(read(calibrated).start, [1,2,5]);
+assert.deepEqual(read(calibrated).front, [1,3,5]);
+assert.deepEqual(read({...calibrated, targets:[{status:'blocked'}]}), read(calibrated));
+assert.deepEqual(read({geometry:pose}).start, [1,2,0]);
+const markerOnly = {calibration:{state:'failed'}, car_display_pose:{state:'ready', geometry:pose}};
+assert.deepEqual(read(markerOnly), {start:[1,2,0],front:[1,3,0]}, 'A failed table calibration must not hide a valid car marker');
+assert.equal(read({calibration:{state:'failed'}, car_display_pose:{state:'failed', geometry:pose}}), null);
+console.log('Car marker pose: 8 checks passed');

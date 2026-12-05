@@ -13,6 +13,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from voice_gateway import VoiceGateway, handler_for
+from voice_map import VoiceMap
 
 
 class VoiceTurnsTest(unittest.TestCase):
@@ -31,7 +32,7 @@ class VoiceTurnsTest(unittest.TestCase):
             self.assertFalse(worker.is_alive(), "Movement must finish or cancel promptly")
 
     def test_unconfigured_learned_words_do_not_move(self):
-        gateway = VoiceGateway(None, 0, 0, 20, None)
+        gateway = VoiceGateway(None, 0, 0, 20, None, voice_map=VoiceMap())
         self.addCleanup(gateway.close)
         for command_id in (5, 6, 25, 28):
             self.assertEqual(gateway.submit(command_id)[0], 422)

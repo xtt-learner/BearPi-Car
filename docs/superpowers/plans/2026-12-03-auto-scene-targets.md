@@ -1,0 +1,20 @@
+# Automatic scene targets and marker calibration
+
+Goal: Photos alone produce localized object targets, automatic car calibration using an agreed printed marker, and conservative collision-checked navigation candidates. User accepted an ArUco marker instead of manual scene/car clicks.
+
+Design: Use DICT_4X4_50 marker 0, black square side 5 cm, top edge toward car front, center vertically over axle midpoint, parallel to driving surface. Static car width defaults to existing 12.2 cm chassis diameter and is configurable; dimensions are equipment parameters, not per-scene annotations. Detect marker corners in multiple registered views, triangulate with reprojection and shape consistency checks. Detect/segment supported object vocabulary with existing DINO/SAM2; associate separate instances across views with shared COLMAP tracks. Never reuse old scene coordinates for uploaded photos. Find support plane from tabletop masks and require consistency with marker normal. Observed free floor is distinct from unknown floor; inflate unknown/obstacles by car radius plus clearance. Plan collision-checked paths only over observed floor. Recognition or calibration failure leaves targets view-only with an explanation. Sparse photographs cannot certify physical traversability, especially cables/glass/moving obstacles.
+
+Interfaces: Generated semantic_scene.json uses dashboard-compatible targets with geometry, gs_navigation, turn_deg, distance_cm and optional unavailable_reason. Recognized targets may be unlocalized (no fabricated 3D position). Job status embeds semantic_scene and semantics state. A local explicit activation replaces gateway scene only while idle, creates a fresh navigation revision/scene generation, and disables stale blue-cup voice binding. Existing default scene remains available. Preview never sends motor commands. No automatic departure after reconstruction or activation.
+
+Plan:
+- [x] Geometry: marker triangulation/calibration and conservative grid planning; synthetic tests for scale, heading, obstacle inflation and unknown cells.
+- [x] Perception: reusable DINO/SAM session, automatic multi-view instance association, marker detection, generated semantic scene and printable marker.
+- [x] Integration: upload settings, worker semantics stage, result API and guarded navigation activation; preserve old demo and routes.
+- [x] Frontend: automatic marking options, job status, candidates and reasons, activate scene and inspect route without motion.
+- [x] Verification: synthetic geometry and association tests, upload/API regressions, voice tests, JavaScript syntax, real local photo pipeline smoke test when weights/images permit, browser validation.
+
+Ruling: Model inference uses locally cached weights by default for automatic jobs, with a clear error if unavailable; no silent endless downloads. No automatic flashing, motor movement, commit or push in this task.
+
+Verification so far: 45 unittest cases passed, JavaScript syntax and Python compilation passed, whitespace checks passed. Actual 4-photo archived reconstruction processed offline on CPU in 54.91 s and localized blue cup + laptop; missing marker correctly kept routes disabled. Reviewer findings fixed: marker URL, stale-reset scene check, preserved terminal heading, slow A* moved outside stop lock, revision route cache, cancellation epoch invalidates pending plans. Legacy route snapshots stay under motion lock. Latest completed upload restored across backend restarts instead of losing upload visibility.
+
+Latest user's six-photo GS job 96287863160d4aac81926153d952bda6 was annotated offline in 71.45 s without retraining GS. Laptop gained reliable multi-view localization; missing ArUco correctly prevented navigation. Restarted only the idle preview backend on localhost:8876. HTTP confirmed marker download, restored job semantics, and 409 rejection for uncalibrated activation. Browser verified checked automatic-target option, laptop GS hotspot + pending-calibration reason, disabled scene activation and printable marker/equipment settings. No real marker scene or hardware driving was available for an end-to-end physical navigation trial.
